@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include "common.h"
+#include "reasoning-budget.h"
 
 #include <string>
 #include <vector>
@@ -86,6 +87,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
+
+// get the reasoning budget sampler state (IDLE, COUNTING, FORCING, DONE)
+// returns REASONING_BUDGET_IDLE if no reasoning budget sampler is configured
+int common_sampler_get_reasoning_state(const struct common_sampler * gsmpl);
 
 // helpers
 

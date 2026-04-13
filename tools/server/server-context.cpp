@@ -97,6 +97,12 @@ struct server_slot {
 
     std::string stopping_word;
 
+    // thinking token KV cache stripping
+    // tracks the position range [think_p0, think_p1) of thinking tokens in the KV cache
+    llama_pos think_p0 = -1; // position of first thinking token (inclusive)
+    llama_pos think_p1 = -1; // position after last thinking token (exclusive)
+    bool      think_stripping_enabled = false;
+
     // state
     slot_state state = SLOT_STATE_IDLE;
 
@@ -186,6 +192,10 @@ struct server_slot {
         // clear speculative decoding stats
         n_draft_total = 0;
         n_draft_accepted = 0;
+
+        // clear thinking token tracking
+        think_p0 = -1;
+        think_p1 = -1;
 
         task_prev = std::move(task);
         task.reset();
@@ -429,6 +439,28 @@ struct server_slot {
             if (!only_metrics) {
                 res["prompt"] = ptask->tokens.detokenize(ctx, true);
                 res["generated"] = generated_text.empty() ? debug_generated_text : generated_text;
+            }
+        }
+
+        // KV cache debug info
+        auto * mem = llama_get_memory(ctx);
+        if (mem) {
+            llama_pos pos_min = llama_memory_seq_pos_min(mem, id);
+            llama_pos pos_max = llama_memory_seq_pos_max(mem, id);
+            res["kv_cache"] = {
+                {"n_tokens",      prompt.n_tokens()},
+                {"pos_min",       pos_min},
+                {"pos_max",       pos_max},
+                {"think_p0",      think_p0},
+                {"think_p1",      think_p1},
+                {"think_strip_enabled", think_stripping_enabled},
+            };
+
+            // dump the actual token IDs in the slot's prompt cache for verification
+            const auto & toks = prompt.tokens.get_text_tokens();
+            res["kv_cache"]["token_ids"] = json::array();
+            for (size_t i = 0; i < toks.size() && i < 4096; i++) {
+                res["kv_cache"]["token_ids"].push_back(toks[i]);
             }
         }
 
@@ -1212,6 +1244,10 @@ private:
             slot.smpl.reset();
         }
 
+        // enable thinking token stripping if reasoning tags are configured
+        slot.think_stripping_enabled = !task.params.sampling.reasoning_budget_start.empty()
+                                    && !task.params.sampling.reasoning_budget_end.empty();
+
         slot.task = std::make_unique<const server_task>(std::move(task));
 
         slot.state = slot.task->is_child()
@@ -1482,7 +1518,51 @@ private:
         queue_results.send(std::move(res));
     }
 
+    // strip thinking tokens from the KV cache to free context for future turns
+    void strip_thinking_tokens(server_slot & slot) {
+        if (!slot.think_stripping_enabled || slot.think_p0 < 0 || slot.think_p1 < 0) {
+            return;
+        }
+        if (slot.think_p1 <= slot.think_p0) {
+            SLT_WRN(slot, "invalid thinking range [%d, %d), skipping strip\n", slot.think_p0, slot.think_p1);
+            return;
+        }
+
+        const int n_think = slot.think_p1 - slot.think_p0;
+        auto * mem = llama_get_memory(slot.ctx);
+
+        // remove thinking tokens from KV cache
+        if (!llama_memory_seq_rm(mem, slot.id, slot.think_p0, slot.think_p1)) {
+            SLT_WRN(slot, "failed to remove thinking tokens [%d, %d) from KV cache\n", slot.think_p0, slot.think_p1);
+            return;
+        }
+
+        // shift all positions after the thinking block down to close the gap
+        llama_memory_seq_add(mem, slot.id, slot.think_p1, -1, -n_think);
+
+        // rebuild prompt.tokens to match the new KV cache state
+        // remove the thinking tokens from the token list
+        llama_tokens new_tokens;
+        const auto & old_tokens = slot.prompt.tokens.get_text_tokens();
+        for (int i = 0; i < (int) old_tokens.size(); i++) {
+            if (i < slot.think_p0 || i >= slot.think_p1) {
+                new_tokens.push_back(old_tokens[i]);
+            }
+        }
+        slot.prompt.tokens.clear();
+        slot.prompt.tokens.insert(new_tokens);
+
+        SLT_INF(slot, "stripped %d thinking tokens from KV cache [%d, %d), new n_tokens = %d\n",
+                n_think, slot.think_p0, slot.think_p1, slot.prompt.n_tokens());
+
+        slot.think_p0 = -1;
+        slot.think_p1 = -1;
+    }
+
     void send_final_response(server_slot & slot) {
+        // strip thinking tokens from KV cache before finalizing
+        strip_thinking_tokens(slot);
+
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -2870,7 +2950,30 @@ private:
 
                 slot.i_batch = -1;
 
+                // track reasoning budget state before accept for transition detection
+                const int rstate_pre = slot.think_stripping_enabled
+                    ? common_sampler_get_reasoning_state(slot.smpl.get()) : REASONING_BUDGET_IDLE;
+
                 common_sampler_accept(slot.smpl.get(), id, true);
+
+                // detect thinking block boundaries from sampler state transitions
+                if (slot.think_stripping_enabled) {
+                    const int rstate_post = common_sampler_get_reasoning_state(slot.smpl.get());
+                    if (rstate_pre == REASONING_BUDGET_IDLE && rstate_post == REASONING_BUDGET_COUNTING) {
+                        // thinking just started — the start tag tokens are already in the KV cache
+                        // p0 = position of the first start tag token
+                        const int n_start = (int) slot.task->params.sampling.reasoning_budget_start.size();
+                        slot.think_p0 = slot.prompt.n_tokens() - n_start + 1;
+                        SLT_INF(slot, "thinking started at KV pos %d (start tag = %d tokens)\n", slot.think_p0, n_start);
+                    }
+                    if (rstate_pre != REASONING_BUDGET_DONE && rstate_post == REASONING_BUDGET_DONE) {
+                        // thinking just ended — the end tag's last token was just accepted
+                        // p1 = one past the current token's position
+                        slot.think_p1 = slot.prompt.n_tokens() + 1;
+                        SLT_INF(slot, "thinking ended at KV pos %d (%d thinking tokens)\n",
+                                slot.think_p1, slot.think_p1 - slot.think_p0);
+                    }
+                }
 
                 // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
                 const int64_t t_current = ggml_time_us();
